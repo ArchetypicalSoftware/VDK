@@ -21,6 +21,7 @@ public class CreateClusterCommand : Command
     private readonly IKindVersionInfoService _kindVersionInfo;
     private readonly IReverseProxyClient _reverseProxy;
     private readonly IYamlObjectSerializer _yaml;
+    private readonly IAuthTokenStore _authTokenStore;
 
     public CreateClusterCommand(
         IConsole console,
@@ -31,6 +32,7 @@ public class CreateClusterCommand : Command
         IHubClient hub,
         IFluxClient flux,
         IReverseProxyClient reverseProxy,
+        IAuthTokenStore authTokenStore,
         Func<string, IKubernetesClient> clientFunc,
         GlobalConfiguration configs)
         : base("cluster", "Create a Vega development cluster")
@@ -43,6 +45,7 @@ public class CreateClusterCommand : Command
         _hub = hub;
         _flux = flux;
         _reverseProxy = reverseProxy;
+        _authTokenStore = authTokenStore;
         _clientFunc = clientFunc;
         _configs = configs;
         var nameOption = new Option<string>("--Name") { DefaultValueFactory = _ => Defaults.ClusterName, Description = "The name of the kind cluster to create." };
@@ -67,6 +70,13 @@ public class CreateClusterCommand : Command
 
     public async Task InvokeAsync(string name = Defaults.ClusterName, int controlPlaneNodes = 1, int workerNodes = 2, string? kubeVersionRequested = null)
     {
+        var auth = _authTokenStore.Read();
+        if (auth is null || auth.ExpiresAt <= DateTimeOffset.UtcNow || !Guid.TryParse(auth.TenantId, out _))
+        {
+            _console.WriteError("Login is required before creating a cluster. Run 'vdk login'.");
+            return;
+        }
+
         // check if the hub and proxy are there
         if (!_reverseProxy.Exists())
             _reverseProxy.Create();
@@ -215,6 +225,19 @@ public class CreateClusterCommand : Command
             var ns = _clientFunc(name.ToLower()).Get<V1Namespace>("vega-system");
             ns.EnsureMetadata().EnsureAnnotations()[_configs.MasterNodeAnnotation] = _yaml.Serialize(masterNode);
             _clientFunc(name.ToLower()).Update(ns);
+            var client = _clientFunc(name.ToLower());
+            var clusterInfo = client.Get<V1ConfigMap>("cluster-info", "vega-system");
+            var isNewClusterInfo = clusterInfo is null;
+            clusterInfo ??= new V1ConfigMap
+            {
+                Metadata = new V1ObjectMeta { Name = "cluster-info", NamespaceProperty = "vega-system" },
+                Data = new Dictionary<string, string>()
+            };
+            clusterInfo.Data ??= new Dictionary<string, string>();
+            clusterInfo.Data["TenantId"] = auth.TenantId;
+            clusterInfo.Data["Environment"] = "dev";
+            if (isNewClusterInfo) client.Create(clusterInfo);
+            else client.Update(clusterInfo);
         }
         catch (Exception e)
         {
